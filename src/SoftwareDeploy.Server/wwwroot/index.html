@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SoftwareDeploy — консоль</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">SoftwareDeploy</div>
+    <nav id="nav">
+      <a href="#/">Обзор</a>
+      <a href="#/devices">Устройства</a>
+      <a href="#/packages">Пакеты</a>
+      <a href="#/assignments">Назначения</a>
+      <a href="#/collections">Коллекции</a>
+      <a href="#/software">Инвентарь</a>
+      <a href="#/agents">Агенты</a>
+      <a href="#/log">Журнал</a>
+    </nav>
+    <div class="who"><span id="live" class="live off" title="Поток событий">●</span> <span id="user"></span>
+      <button id="logout" class="logout hidden" title="Скрыть консоль в этой вкладке">Выйти</button></div>
+  </header>
+  <div id="devbanner" class="banner hidden">DevMode: авторизация отключена. Не используйте в рабочей среде.</div>
+  <main id="view"></main>
+  <div id="modal" class="modal hidden"><div class="modal-box" id="modal-box"></div></div>
+  <div id="toasts"></div>
+  <script src="app.js"></script>
+</body>
+</html>
