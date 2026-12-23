@@ -37,6 +37,14 @@ public sealed record AssignmentRequest(
 
 public sealed record AssignmentUpdate(bool? Enabled, AssignmentIntent? Intent, int? PinnedVersionId, bool ClearPin);
 
+/// <summary>Удалить программу (любую, не только поставленную агентом) с устройств цели.</summary>
+public sealed record RemovalRequest(
+    string Name,
+    string? UninstallCommand,
+    TargetType TargetType,
+    string? TargetValue,
+    string? TargetDisplay);
+
 public sealed record CollectionRequest(string Name, string? Description);
 
 public sealed record MembersRequest(int[] DeviceIds);
@@ -319,6 +327,7 @@ public static partial class AdminEndpoints
                 return new
                 {
                     p.Id, p.Name, p.Description, p.CreatedUtc,
+                    removalOnly = p.Versions.Count > 0 && p.Versions.All(v => v.RemovalOnly),
                     latestVersionId = latest?.Id, latestVersion = latest?.Version,
                     assignments = assignmentCounts.GetValueOrDefault(p.Id),
                     targeted = s.targeted, compliant = s.compliant, failed = s.failed,
@@ -372,6 +381,8 @@ public static partial class AdminEndpoints
             var log = lf.CreateLogger("Upload");
             var pkg = await db.Packages.FirstOrDefaultAsync(x => x.Id == id, ct);
             if (pkg == null) return Results.NotFound();
+            if (await db.PackageVersions.AnyAsync(v => v.PackageId == id && v.StoredFileName == "", ct))
+                return Error("Это правило удаления, установщик в него загрузить нельзя. Создайте обычный пакет.");
 
             if (ctx.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
                 limit.MaxRequestBodySize = null;
@@ -449,6 +460,7 @@ public static partial class AdminEndpoints
         v.Id, v.PackageId, v.Version, v.InstallerType, v.FileName, v.Sha256, v.Size, v.InstallArgs, v.UninstallCommand,
         v.SuccessExitCodes, v.TimeoutMinutes, v.DetectionType, v.DetectionProductCode, v.DetectionDisplayName,
         v.DetectionFilePath, v.DetectionScript, v.DetectionCheckVersion, v.Notes, v.CreatedUtc, v.CreatedBy, v.IsRetired,
+        v.RemovalOnly,
     };
 
     private static InstallerType GuessType(string fileName) => Path.GetExtension(fileName).ToLowerInvariant() switch
@@ -538,36 +550,10 @@ public static partial class AdminEndpoints
         {
             var pkg = await db.Packages.FirstOrDefaultAsync(p => p.Id == req.PackageId, ct);
             if (pkg == null) return Error("Пакет не найден");
-            var value = req.TargetValue?.Trim() ?? "";
-            string display;
-            switch (req.TargetType)
-            {
-                case TargetType.All:
-                    value = "";
-                    display = "Все устройства";
-                    break;
-                case TargetType.Device:
-                    if (!int.TryParse(value, out var did) || await db.Devices.FirstOrDefaultAsync(d => d.Id == did, ct) is not { } dev)
-                        return Error("Устройство не найдено");
-                    display = dev.Name;
-                    break;
-                case TargetType.Collection:
-                    if (!int.TryParse(value, out var cid) || await db.Collections.FirstOrDefaultAsync(c => c.Id == cid, ct) is not { } col)
-                        return Error("Коллекция не найдена");
-                    display = col.Name;
-                    break;
-                case TargetType.AdGroup:
-                    try { value = new SecurityIdentifier(value).Value; }
-                    catch { return Error("Укажите SID группы AD (выберите группу из поиска)"); }
-                    display = string.IsNullOrWhiteSpace(req.TargetDisplay) ? value : req.TargetDisplay.Trim();
-                    break;
-                case TargetType.OrganizationalUnit:
-                    if (!value.Contains("DC=", StringComparison.OrdinalIgnoreCase)) return Error("Укажите distinguishedName OU, например OU=Workstations,DC=corp,DC=local");
-                    display = string.IsNullOrWhiteSpace(req.TargetDisplay) ? value : req.TargetDisplay.Trim();
-                    break;
-                default:
-                    return Error("Неизвестный тип цели");
-            }
+            if (req.Intent == AssignmentIntent.Install && await IsRemovalRuleAsync(db, pkg.Id, ct))
+                return Error("Это правило удаления: его можно назначить только на удаление");
+            var (value, display, targetError) = await ResolveTargetAsync(db, req.TargetType, req.TargetValue, req.TargetDisplay, ct);
+            if (targetError != null) return Error(targetError);
 
             if (req.PinnedVersionId is { } pin && !await db.PackageVersions.AnyAsync(v => v.Id == pin && v.PackageId == pkg.Id, ct))
                 return Error("Закреплённая версия не принадлежит пакету");
@@ -591,6 +577,8 @@ public static partial class AdminEndpoints
         {
             var a = await db.Assignments.FirstOrDefaultAsync(x => x.Id == id, ct);
             if (a == null) return Results.NotFound();
+            if (req.Intent == AssignmentIntent.Install && await IsRemovalRuleAsync(db, a.PackageId, ct))
+                return Error("Это правило удаления: его можно назначить только на удаление");
             if (req.Enabled is { } en) a.Enabled = en;
             if (req.Intent is { } it) a.Intent = it;
             if (req.ClearPin) a.PinnedVersionId = null;
@@ -616,6 +604,94 @@ public static partial class AdminEndpoints
             push.PushAll();
             return Results.Ok();
         });
+
+        // Удаление любой программы: правило «найти по DisplayName и удалить» + назначение на удаление.
+        g.MapPost("/removals", async (RemovalRequest req, HttpContext ctx, DeployDb db, StatePushQueue push, CancellationToken ct) =>
+        {
+            var pattern = req.Name?.Trim() ?? "";
+            if (pattern.Length is 0 or > 300) return Error("Укажите название программы (до 300 символов)");
+            if (pattern.Replace("*", "").Replace("?", "").Trim().Length < 3)
+                return Error("Маска слишком общая: в названии должно быть хотя бы 3 обычных символа");
+            var command = string.IsNullOrWhiteSpace(req.UninstallCommand) ? null : req.UninstallCommand.Trim();
+            var (value, display, targetError) = await ResolveTargetAsync(db, req.TargetType, req.TargetValue, req.TargetDisplay, ct);
+            if (targetError != null) return Error(targetError);
+
+            // То же правило (та же маска и команда) используем повторно, чтобы не плодить пакеты.
+            var rule = await db.PackageVersions
+                .Where(v => v.StoredFileName == "" && v.DetectionDisplayName == pattern && v.UninstallCommand == command)
+                .OrderBy(v => v.Id).FirstOrDefaultAsync(ct);
+            Package pkg;
+            if (rule != null)
+            {
+                pkg = await db.Packages.FirstAsync(p => p.Id == rule.PackageId, ct);
+            }
+            else
+            {
+                var name = "Удаление: " + pattern;
+                for (var n = 2; await db.Packages.AnyAsync(p => p.Name == name, ct); n++) name = $"Удаление: {pattern} ({n})";
+                pkg = new Package { Name = name, Description = "Удаляет программу, найденную по названию, в том числе установленную не через агент", CreatedUtc = DateTime.UtcNow };
+                pkg.Versions.Add(new PackageVersion
+                {
+                    Version = "любая", InstallerType = InstallerType.Exe, FileName = "", StoredFileName = "", Sha256 = "", Size = 0,
+                    UninstallCommand = command, TimeoutMinutes = 30,
+                    DetectionType = DetectionType.Registry, DetectionDisplayName = pattern, DetectionCheckVersion = false,
+                    CreatedUtc = DateTime.UtcNow, CreatedBy = ctx.UserName(),
+                });
+                db.Packages.Add(pkg);
+                AddAudit(db, ctx, "removal.create", $"{pkg.Name}" + (command != null ? $", команда: {command}" : ""));
+                await db.SaveChangesAsync(ct);
+            }
+
+            var a = await db.Assignments.FirstOrDefaultAsync(x => x.PackageId == pkg.Id && x.TargetType == req.TargetType && x.TargetValue == value, ct);
+            if (a == null)
+            {
+                a = new Assignment
+                {
+                    PackageId = pkg.Id, TargetType = req.TargetType, TargetValue = value, TargetDisplay = display,
+                    Intent = AssignmentIntent.Uninstall, Enabled = true, CreatedUtc = DateTime.UtcNow, CreatedBy = ctx.UserName(),
+                };
+                db.Assignments.Add(a);
+            }
+            a.Intent = AssignmentIntent.Uninstall;
+            a.Enabled = true;
+            AddAudit(db, ctx, "assignment.create", $"{pkg.Name}: Uninstall → {req.TargetType} {display}");
+            await db.SaveChangesAsync(ct);
+            push.PushAll();
+            return Results.Ok(new { packageId = pkg.Id, assignmentId = a.Id, packageName = pkg.Name });
+        });
+    }
+
+    private static Task<bool> IsRemovalRuleAsync(DeployDb db, int packageId, CancellationToken ct) =>
+        db.PackageVersions.AnyAsync(v => v.PackageId == packageId && v.StoredFileName == "", ct);
+
+    private static async Task<(string Value, string Display, string? Error)> ResolveTargetAsync(
+        DeployDb db, TargetType type, string? rawValue, string? rawDisplay, CancellationToken ct)
+    {
+        var value = rawValue?.Trim() ?? "";
+        var named = string.IsNullOrWhiteSpace(rawDisplay) ? null : rawDisplay.Trim();
+        switch (type)
+        {
+            case TargetType.All:
+                return ("", "Все устройства", null);
+            case TargetType.Device:
+                if (!int.TryParse(value, out var did) || await db.Devices.FirstOrDefaultAsync(d => d.Id == did, ct) is not { } dev)
+                    return ("", "", "Устройство не найдено");
+                return (value, dev.Name, null);
+            case TargetType.Collection:
+                if (!int.TryParse(value, out var cid) || await db.Collections.FirstOrDefaultAsync(c => c.Id == cid, ct) is not { } col)
+                    return ("", "", "Коллекция не найдена");
+                return (value, col.Name, null);
+            case TargetType.AdGroup:
+                try { value = new SecurityIdentifier(value).Value; }
+                catch { return ("", "", "Укажите SID группы AD (выберите группу из поиска)"); }
+                return (value, named ?? value, null);
+            case TargetType.OrganizationalUnit:
+                if (!value.Contains("DC=", StringComparison.OrdinalIgnoreCase))
+                    return ("", "", "Укажите distinguishedName OU, например OU=Workstations,DC=corp,DC=local");
+                return (value, named ?? value, null);
+            default:
+                return ("", "", "Неизвестный тип цели");
+        }
     }
 
     // ---------------------------------------------------------------- коллекции

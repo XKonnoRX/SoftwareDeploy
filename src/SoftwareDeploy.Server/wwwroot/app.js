@@ -227,6 +227,7 @@ async function renderDevices() {
 async function renderDevice(id) {
   const r = await api('/devices/' + id);
   const d = r.device;
+  ui.cache.device = r;
   const tab = ui.deviceTab;
   const tabs = [['deploy', `Развертывания (${r.deployments.length})`], ['software', `Установленное ПО (${r.software.length})`],
     ['history', 'История ПО'], ['log', 'Журнал'], ['info', 'Сведения']];
@@ -244,9 +245,10 @@ async function renderDevice(id) {
   } else if (tab === 'software') {
     body = `<div class="toolbar"><input type="search" id="sflt" placeholder="Фильтр" style="width:280px">
       <span class="muted small">Обновлено: ${esc(fmt(d.inventoryUpdatedUtc))}</span></div>
-      <table id="stbl"><thead><tr><th>Название</th><th>Версия</th><th>Издатель</th><th>Дата установки</th><th>Область</th></tr></thead><tbody>
-      ${r.software.map(s => `<tr><td>${esc(s.name)}</td><td>${esc(s.version)}</td><td class="small">${esc(s.publisher)}</td><td class="small">${esc(s.installDate)}</td>
-        <td class="small muted">${esc(s.scope.startsWith('user:') ? 'пользователь' : s.scope)}</td></tr>`).join('')}</tbody></table>`;
+      <table id="stbl"><thead><tr><th>Название</th><th>Версия</th><th>Издатель</th><th>Дата установки</th><th>Область</th><th></th></tr></thead><tbody>
+      ${r.software.map((s, i) => `<tr><td>${esc(s.name)}</td><td>${esc(s.version)}</td><td class="small">${esc(s.publisher)}</td><td class="small">${esc(s.installDate)}</td>
+        <td class="small muted">${esc(s.scope.startsWith('user:') ? 'пользователь' : s.scope)}</td>
+        <td><button class="link danger" onclick="App.swRemoveFromDevice(${i})">удалить</button></td></tr>`).join('')}</tbody></table>`;
   } else if (tab === 'history') {
     body = `<table><thead><tr><th>Время</th><th>Изменение</th><th>Программа</th><th>Было</th><th>Стало</th></tr></thead><tbody>
       ${r.inventoryEvents.map(e => `<tr><td class="small">${esc(fmt(e.timeUtc))}</td><td>${invBadge(e.kind)}</td><td>${esc(e.name)}</td>
@@ -288,17 +290,19 @@ async function renderPackages() {
   const list = await api('/packages');
   ui.cache.packages = list;
   view().innerHTML = `
-    <h1>Пакеты <button class="primary" onclick="App.pkgNew()">+ Новый пакет</button></h1>
+    <h1>Пакеты <button class="primary" onclick="App.pkgNew()">+ Новый пакет</button>
+      <button onclick="App.swRemove('')" title="Удалить программу по названию, даже если её ставили не через агент">+ Правило удаления</button></h1>
     ${list.length ? '' : '<div class="panel">Создайте пакет, затем загрузите в него версию установщика (MSI, EXE или ZIP). Каждая новая версия автоматически раздаётся всем, кому пакет назначен.</div>'}
     ${list.map(p => `
     <div class="panel pkg">
       <div class="pkg-head">
         <span class="name">${esc(p.name)}</span>
-        ${p.latestVersion ? `<span class="badge b-info">последняя: ${esc(p.latestVersion)}</span>` : '<span class="badge b-warn">нет версий</span>'}
+        ${p.removalOnly ? '<span class="badge b-warn">правило удаления</span>'
+          : p.latestVersion ? `<span class="badge b-info">последняя: ${esc(p.latestVersion)}</span>` : '<span class="badge b-warn">нет версий</span>'}
         <span class="small muted">назначений: ${p.assignments} · соответствует ${p.compliant} из ${p.targeted}</span>
         ${p.failed ? `<span class="badge b-bad">${p.failed} ошибок</span>` : ''}
         <span class="grow" style="flex:1"></span>
-        <button class="primary" onclick="App.verUpload(${p.id})">Загрузить версию</button>
+        ${p.removalOnly ? '' : `<button class="primary" onclick="App.verUpload(${p.id})">Загрузить версию</button>`}
         <button onclick="App.asgNew(${p.id})">Назначить</button>
         <button onclick="App.pkgEdit(${p.id})">Изменить</button>
         <button class="danger" onclick="App.pkgDelete(${p.id})">Удалить</button>
@@ -307,9 +311,11 @@ async function renderPackages() {
       ${p.versions.length ? `<table><thead><tr><th>Версия</th><th>Тип</th><th>Файл</th><th>Параметры</th><th>Обнаружение</th><th>Загружена</th><th></th></tr></thead><tbody>
         ${p.versions.map(v => `<tr>
           <td><b>${esc(v.version)}</b> ${v.isRetired ? '<span class="badge b-gray">выведена</span>' : v.id === p.latestVersionId ? '<span class="badge b-ok">актуальная</span>' : ''}</td>
-          <td>${esc(v.installerType)}</td>
+          ${v.removalOnly ? `<td>—</td><td class="small muted">без файла</td>
+          <td class="mono small">${v.uninstallCommand ? esc(v.uninstallCommand) : '<span class="muted">команда подбирается автоматически</span>'}</td>`
+          : `<td>${esc(v.installerType)}</td>
           <td class="small">${esc(v.fileName)}<div class="muted">${size(v.size)} · <span class="mono" title="SHA-256">${esc(v.sha256.slice(0, 16))}…</span></div></td>
-          <td class="mono">${esc(v.installArgs || '')}</td>
+          <td class="mono">${esc(v.installArgs || '')}</td>`}
           <td class="small">${esc(detectText(v))}</td>
           <td class="small">${esc(fmt(v.createdUtc))}<div class="muted">${esc(v.createdBy || '')}</div></td>
           <td style="white-space:nowrap"><button class="link" onclick="App.verEdit(${p.id}, ${v.id})">изменить</button>
@@ -445,6 +451,8 @@ async function asgNew(packageId) {
     <div class="modal-actions"><button onclick="closeModal()">Отмена</button><button class="primary" id="a-save">Создать</button></div>`);
   const fillVersions = () => {
     const p = packages.find(x => x.id === +$('#a-pkg').value);
+    if (p.removalOnly) $('#a-intent').value = 'Uninstall';
+    $('#a-intent').disabled = !!p.removalOnly;
     $('#a-ver').innerHTML = `<option value="">Всегда последняя (автообновление)</option>` +
       p.versions.map(v => `<option value="${v.id}">Закрепить ${esc(v.version)}</option>`).join('');
   };
@@ -526,6 +534,7 @@ async function asgEdit(id) {
       ${p.versions.map(v => `<option value="${v.id}" ${v.id === a.pinnedVersionId ? 'selected' : ''}>Закрепить ${esc(v.version)}</option>`).join('')}</select></label>
     <div class="modal-actions"><button onclick="closeModal()">Отмена</button><button class="primary" id="e-save">Сохранить</button></div>`);
   $('#e-intent').value = a.intent;
+  $('#e-intent').disabled = !!p.removalOnly;
   $('#e-save').onclick = () => run(async () => {
     const pv = $('#e-ver').value;
     await api('/assignments/' + id, { method: 'PUT', body: { intent: $('#e-intent').value, pinnedVersionId: pv ? +pv : null, clearPin: !pv } });
@@ -594,7 +603,53 @@ async function swDevices(i) {
   openModal(`<h3>${esc(s.name)} ${esc(s.version || '')}</h3>
     <div class="picklist" style="max-height:420px">${list.map(d => `<div onclick="closeModal();location.hash='#/devices/${d.id}'">
       <span class="dot ${d.online ? 'on' : ''}"></span>${esc(d.name)} <span class="muted small">${d.online ? '' : esc(ago(d.lastSeenUtc))}</span></div>`).join('')}</div>
-    <div class="modal-actions"><button onclick="closeModal()">Закрыть</button></div>`);
+    <div class="modal-actions"><button class="danger" id="sw-rm">Удалить с устройств…</button><button onclick="closeModal()">Закрыть</button></div>`);
+  $('#sw-rm').onclick = () => swRemove(s.name);
+}
+
+// Удаление любой программы по названию. Создаёт правило удаления и назначение на выбранную цель.
+async function swRemove(name, device) {
+  const [devices, collections] = await Promise.all([api('/devices'), api('/collections')]);
+  ui.cache.devices = devices; ui.cache.collections = collections;
+  openModal(`<h3>Удалить программу</h3>
+    <label class="f"><span>Название, как в «Программы и компоненты» (* — любые символы)</span>
+      <input type="text" id="r-name" value="${esc(name)}" placeholder="Например, WinRAR*"></label>
+    <label class="f"><span>Откуда удалить</span><select id="r-tt">
+      ${device ? `<option value="this">С устройства ${esc(device.name)}</option>` : ''}
+      <option value="All">Со всех устройств</option><option value="Collection">С коллекции</option>
+      <option value="AdGroup">С группы AD</option><option value="OrganizationalUnit">С OU</option>
+      <option value="Device">${device ? 'С другого устройства' : 'С устройства'}</option></select></label>
+    <div id="a-target"></div>
+    <details style="margin:8px 0"><summary class="small">Своя команда удаления</summary>
+      <label class="f"><span>Команда (выполняется от имени SYSTEM, без окон)</span>
+        <input type="text" id="r-cmd" placeholder='"C:\\Program Files\\App\\uninstall.exe" /S'></label>
+      <div class="hint">Пусто — агент подберёт сам: MSI, тихая команда из реестра, Inno Setup, NSIS.</div></details>
+    <div class="hint">Агент удалит все программы с подходящим названием и будет удалять их снова, если их установят опять.
+      Чтобы снова разрешить программу, удалите назначение в разделе «Назначения».</div>
+    <div class="modal-actions"><button onclick="closeModal()">Отмена</button><button class="primary" id="r-save">Удалить</button></div>`);
+  const onTarget = () => {
+    const v = $('#r-tt').value;
+    if (v === 'this') { pick = { value: String(device.id), display: device.name }; $('#a-target').innerHTML = ''; return; }
+    targetPicker(v);
+    if (v === 'All') $('#a-target').innerHTML = '<div class="hint">Программа будет удалена со всех устройств с агентом, включая новые.</div>';
+  };
+  $('#r-tt').onchange = onTarget;
+  onTarget();
+  $('#r-save').onclick = () => run(async () => {
+    const n = $('#r-name').value.trim();
+    if (!n) throw new Error('Укажите название программы');
+    const v = $('#r-tt').value;
+    const targetType = v === 'this' ? 'Device' : v;
+    if (targetType !== 'All' && !pick) throw new Error('Выберите, откуда удалить');
+    const r = await api('/removals', { method: 'POST', body: {
+      name: n, uninstallCommand: $('#r-cmd').value, targetType,
+      targetValue: pick?.value || '', targetDisplay: pick?.display || '',
+    } });
+    closeModal();
+    if (device && v === 'this') { ui.deviceTab = 'deploy'; route(); }
+    else if (currentPath() === 'assignments') route(); else location.hash = '#/assignments';
+    return r;
+  }, 'Удаление назначено — агенты в сети начнут сразу');
 }
 
 // ============================================================ агенты
@@ -857,6 +912,11 @@ window.App = {
   colAdd,
   colRemove: (id, deviceId) => run(async () => { await api(`/collections/${id}/members/${deviceId}`, { method: 'DELETE' }); route(); }, 'Убрано из коллекции'),
   swDevices,
+  swRemove,
+  swRemoveFromDevice(i) {
+    const r = ui.cache.device;
+    swRemove(r.software[i].name, r.device);
+  },
 };
 
 // ============================================================ старт

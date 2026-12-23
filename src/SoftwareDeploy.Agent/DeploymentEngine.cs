@@ -153,6 +153,13 @@ public sealed class DeploymentEngine(
         Report(p, DeploymentState.Uninstalling, null, $"Удаление версии {detected.Version}", false);
         var un = await installer.UninstallAsync(p, detected, ct);
         var left = await detector.DetectAsync(p, ct);
+        // Некоторые деинсталляторы (NSIS, часть exe) копируют себя во временную папку и сразу
+        // завершаются, а удаление идёт дальше. Ждём, пока запись исчезнет из реестра.
+        for (var i = 0; i < 36 && un.Success && left.Installed && !un.RebootRequired; i++)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            left = await detector.DetectAsync(p, ct);
+        }
         if (un.Success && (!left.Installed || un.RebootRequired))
         {
             _failures.TryRemove(Key(p), out _);

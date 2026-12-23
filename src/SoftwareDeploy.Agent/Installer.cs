@@ -119,19 +119,41 @@ public sealed partial class InstallerRunner(IOptions<AgentOptions> options, ILog
             return await RunWithMsiRetryAsync(p, "cmd.exe", $"/s /c \"{ResolveInDir(p.UninstallCommand, dir)}\"", dir, ct, null);
         }
 
-        var code = p.Detection.Type == DetectionType.MsiProductCode ? p.Detection.ProductCode
-            : detected.Entry is { WindowsInstaller: true } e && ProductCodeRegex().IsMatch(e.KeyName) ? e.KeyName : null;
-        if (code != null)
+        if (p.Detection.Type == DetectionType.MsiProductCode && p.Detection.ProductCode is { } code && ProductCodeRegex().IsMatch(code))
         {
             var msiLog = MsiLogPath(p, "uninstall");
             return await RunWithMsiRetryAsync(p, "msiexec.exe", $"/x {code} /qn /norestart /l*v \"{msiLog}\"", null, ct, msiLog);
         }
 
-        if (!string.IsNullOrWhiteSpace(detected.Entry?.QuietUninstallString))
-            return await RunWithMsiRetryAsync(p, "cmd.exe", $"/s /c \"{detected.Entry.QuietUninstallString}\"", _opt.WorkDirectory, ct, null);
+        // Удаляем все подходящие записи: под маску «Foo*» может попасть несколько программ.
+        var entries = p.Detection.Type == DetectionType.Registry ? Detector.FindAll(p)
+            : detected.Entry != null ? [detected.Entry] : [];
+        if (entries.Count == 0)
+            return new InstallResult(false, -1, false,
+                "Приложение найдено не через реестр, поэтому команду удаления не подобрать. Укажите команду удаления в версии пакета.");
 
-        return new InstallResult(false, -1, false,
-            "Не задана команда удаления, и у приложения нет QuietUninstallString. Укажите команду удаления в версии пакета.");
+        var results = new List<(UninstallEntry Entry, InstallResult Result)>();
+        foreach (var entry in entries)
+        {
+            var (plan, error) = UninstallCommands.For(entry);
+            if (plan == null)
+            {
+                results.Add((entry, new InstallResult(false, -1, false, error!)));
+                continue;
+            }
+            log.LogInformation("Удаление «{Name}» ({Kind})", entry.DisplayName, plan.Kind);
+            var msiLog = plan.IsMsi ? MsiLogPath(p, "uninstall") : null;
+            var args = plan.IsMsi ? $"{plan.Args} /l*v \"{msiLog}\"" : plan.Args;
+            var dir = plan.IsMsi ? null : Path.GetDirectoryName(plan.Exe) is { Length: > 0 } d && Directory.Exists(d) ? d : _opt.WorkDirectory;
+            var r = await RunWithMsiRetryAsync(p, plan.Exe, args, dir, ct, msiLog);
+            results.Add((entry, r with { Message = $"{r.Message} ({plan.Kind})" }));
+        }
+
+        if (results.Count == 1) return results[0].Result;
+        var failed = results.Where(x => !x.Result.Success).ToList();
+        return new InstallResult(failed.Count == 0, failed.FirstOrDefault().Result?.ExitCode ?? 0,
+            results.Any(x => x.Result.RebootRequired),
+            string.Join("; ", results.Select(x => $"{x.Entry.DisplayName}: {x.Result.Message}")));
     }
 
     /// <summary>

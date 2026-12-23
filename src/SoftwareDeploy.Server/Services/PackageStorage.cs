@@ -44,6 +44,7 @@ public sealed class PackageStorage
 
     public void Delete(string storedFileName)
     {
+        if (string.IsNullOrEmpty(storedFileName)) return; // у правила удаления файла нет
         try { File.Delete(GetPath(storedFileName)); } catch (IOException) { }
     }
 }

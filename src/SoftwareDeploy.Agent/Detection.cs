@@ -18,6 +18,12 @@ public sealed record DetectionResult(bool Installed, string? Version, UninstallE
     }
 }
 
+public static class DesiredPackageExtensions
+{
+    /// <summary>Правило удаления: у пакета нет файла, программа только удаляется.</summary>
+    public static bool IsRemovalRule(this DesiredPackage p) => string.IsNullOrEmpty(p.Sha256);
+}
+
 public sealed class Detector(ILogger<Detector> log)
 {
     public async Task<DetectionResult> DetectAsync(DesiredPackage p, CancellationToken ct)
@@ -37,10 +43,7 @@ public sealed class Detector(ILogger<Detector> log)
 
             case DetectionType.Registry:
             {
-                if (string.IsNullOrWhiteSpace(d.DisplayNamePattern)) return DetectionResult.NotInstalled;
-                var rx = WildcardToRegex(d.DisplayNamePattern);
-                var best = InventoryScanner.ReadAll()
-                    .Where(e => e.DisplayName != null && rx.IsMatch(e.DisplayName.Trim()))
+                var best = FindAll(p)
                     .OrderByDescending(e => e.DisplayVersion, Comparer<string?>.Create(VersionUtil.Compare))
                     .FirstOrDefault();
                 return best == null ? DetectionResult.NotInstalled : new DetectionResult(true, best.DisplayVersion, best);
@@ -109,6 +112,20 @@ public sealed class Detector(ILogger<Detector> log)
         {
             try { File.Delete(file); } catch { }
         }
+    }
+
+    /// <summary>
+    /// Все записи Uninstall, подходящие под DisplayName пакета. Для правил удаления — только
+    /// видимые в «Программы и компоненты»: скрытые компоненты и обновления маска не задевает.
+    /// </summary>
+    public static List<UninstallEntry> FindAll(DesiredPackage p)
+    {
+        if (p.Detection.Type != DetectionType.Registry || string.IsNullOrWhiteSpace(p.Detection.DisplayNamePattern)) return [];
+        var rx = WildcardToRegex(p.Detection.DisplayNamePattern);
+        return InventoryScanner.ReadAll()
+            .Where(e => e.DisplayName != null && rx.IsMatch(e.DisplayName.Trim()))
+            .Where(e => !p.IsRemovalRule() || (!e.SystemComponent && !e.IsUpdate))
+            .ToList();
     }
 
     public static Regex WildcardToRegex(string pattern) =>
